@@ -3,6 +3,8 @@ import random
 import subprocess
 import re
 import json
+import logging
+import posixpath
 from typing import Dict, List, Tuple, Optional
 from bs4 import BeautifulSoup
 
@@ -244,11 +246,12 @@ def _extract_patch_lines(patch_content: str) -> Dict[str, List[int]]:
 def _analyze_file_coverage(
     coverage_dir: str, 
     file_path: str, 
-    lines: List[int]
+    lines: List[int],
+    python_index=None,
 ) -> Optional[Dict]:
     # Analyze coverage for a single file
     
-    html_path = _find_coverage_html(coverage_dir, file_path)
+    html_path = _find_coverage_html(coverage_dir, file_path, python_index)
     if not html_path:
         return None
     
@@ -289,8 +292,40 @@ def _analyze_file_coverage(
     }
 
 
-def _find_coverage_html(coverage_dir: str, source_file: str) -> Optional[str]:
+def _source_key(path: str) -> str:
+    return posixpath.normpath(path.replace('\\', '/'))
+
+
+def _python_coverage_index(coverage_dir: str) -> Dict[str, set]:
+    # coverage.py hashes parent directories in HTML filenames, not in the index.
+    index = defaultdict(set)
+    index_file = os.path.join(coverage_dir, 'index.html')
+    if not os.path.isfile(index_file):
+        return index
+    with open(index_file, encoding='utf-8') as f:
+        soup = BeautifulSoup(f, 'html.parser')
+    for link in soup.select('td.name a[href]'):
+        name = _source_key(link.get_text(strip=True))
+        href = link['href']
+        if name.endswith('.py') and href.endswith('.html') and '/' not in href and '\\' not in href:
+            index[name].add(href)
+    return index
+
+
+def _find_coverage_html(coverage_dir: str, source_file: str, python_index=None) -> Optional[str]:
     # Find the corresponding coverage HTML file
+    if source_file.endswith('.py'):
+        if python_index is None:
+            python_index = _python_coverage_index(coverage_dir)
+        if python_index:
+            matches = python_index.get(_source_key(source_file), set())
+            if len(matches) == 1:
+                path = os.path.join(coverage_dir, next(iter(matches)))
+                if os.path.isfile(path):
+                    return path
+            logging.warning('Missing or ambiguous coverage report for %s', source_file)
+            return None
+
     html_file = os.path.join(coverage_dir, source_file + '.html')
     if os.path.exists(html_file):
         return html_file
@@ -306,6 +341,10 @@ def _find_coverage_html(coverage_dir: str, source_file: str) -> Optional[str]:
         if os.path.exists(html_file):
             return html_file
     
+    if source_file.endswith('.py'):
+        logging.warning('No exact Python coverage report for %s', source_file)
+        return None
+
     basename_only = os.path.basename(source_file).rsplit('.', 1)[0]
     for root, dirs, files in os.walk(coverage_dir):
         for file in files:
@@ -528,6 +567,10 @@ def calculate_patch_coverage(instance_log_dir: str) -> Dict:
         result['error'] = "No related files found in patch"
         return result
     
+    python_index = None
+    if any(path.endswith('.py') for path in related_lines_in_patch):
+        python_index = _python_coverage_index(coverage_dir)
+
     for file_path, lines in related_lines_in_patch.items():
         if file_path.startswith('docs/') or file_path.endswith('.md'):
             continue
@@ -536,7 +579,7 @@ def calculate_patch_coverage(instance_log_dir: str) -> Dict:
             continue
         
         file_result = _analyze_file_coverage(
-            coverage_dir, file_path, lines
+            coverage_dir, file_path, lines, python_index
         )
         
         if file_result:
